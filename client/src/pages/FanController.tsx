@@ -2,17 +2,26 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { Bluetooth, AlertCircle, AudioLines, CheckCircle2, Zap, Power, Wifi } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DebugConsole, type DebugMessage } from '@/components/DebugConsole';
-import { BLE_SERVICE_UUIDS, resolveBleProfile } from '@/lib/ble-profiles';
+import {
+  BLE_SERVICE_UUIDS,
+  PM_BLE_PROFILE,
+  resolveBleProfile,
+  type BleProfile,
+} from '@/lib/ble-profiles';
 import { writeBleCharacteristicChunked } from '@/lib/ble-write';
+import { LineBuffer } from '@/lib/line-buffer';
+import { ModeTracker, parseSpeedInput, steadySpeed, type MotorMode } from '@/lib/motor-control';
 import {
   TelemetryStreamParser,
   type MotorTelemetry,
   anomalyLabel,
   isAnomalyDetectionActive,
+  radSToRpm,
   ANOMALY_BLOCKED_SCORE,
   ANOMALY_SLOWED_SCORE,
 } from '@/lib/telemetry-parser';
 import type { TransportKind } from '@/lib/transport/types';
+import { formatWifiConnectCmd, redactWifiCommand, wifiCredentialError } from '@/lib/wifi-connect-cmd';
 import { WifiHttpTransport } from '@/lib/wifi-transport';
 import { parseWifiStatusLine, type WifiDeviceStatus } from '@/lib/wifi-status';
 import { loadStoredWifiNetworks, saveWifiNetwork, loadStoredDeviceIps, saveDeviceIp, clearAllStoredWifi } from '@/lib/wifi-credentials';
@@ -33,6 +42,7 @@ declare global {
     services?: (string | number)[];
   }
   interface BluetoothDevice {
+    name?: string;
     gatt?: BluetoothRemoteGATTServer;
     addEventListener(type: 'gattserverdisconnected', listener: () => void): void;
     removeEventListener(type: 'gattserverdisconnected', listener: () => void): void;
@@ -65,24 +75,9 @@ declare global {
   }
 }
 
-type MotorMode = 'stop' | 'low' | 'high' | 'custom';
-
-/** Firmware accepts motor speed refs in -300..300 rad/s (legacy BLE: M<n>, M0 = stop; negative = reverse). */
+/** Firmware accepts motor speed refs in -300..300 rad/s (legacy BLE: M<n>, 0 = stop; negative = reverse). */
 const MOTOR_SPEED_MIN_RAD_S = -300;
 const MOTOR_SPEED_MAX_RAD_S = 300;
-
-type MotorPresetMode = 'low' | 'high';
-
-/** Preset setpoints in rad/s. Button labels read from here so they cannot drift from the command. */
-const MOTOR_PRESET_RAD_S: Record<MotorPresetMode, number> = {
-  low: 30,
-  high: 50,
-};
-
-const MOTOR_PRESET_MODES: MotorPresetMode[] = ['low', 'high'];
-
-/** How close reported speed must be to a preset for that button to light up. */
-const MOTOR_PRESET_MATCH_RAD_S = 5;
 
 /** Bar heights for the audio-mode level indicator, within an h-8 row. */
 const AUDIO_LEVEL_BARS = ['10px', '22px', '14px', '28px', '18px', '24px'];
@@ -104,10 +99,14 @@ function anomalyScoreBarClass(score: number): string {
 /** How long transient error banners stay visible before auto-dismiss. */
 const ERROR_DISMISS_MS = 5000;
 
+/** How long the "Wi-Fi is disabled" notice stays visible after connecting. */
+const WIFI_NOTICE_MS = 5000;
+
 /**
  * FanController Component
  *
- * Web Bluetooth SPP interface for Silicon Labs SiWG917 motor control demo
+ * Web Bluetooth SPP interface for the Silicon Labs motor control demos
+ * (EFR32MG26, MG24 and SiWG917 boards, see `ble-profiles.ts`)
  * Demonstrates integration of:
  * - Bluetooth Connectivity (Web Bluetooth SPP)
  * - Motor Control (speed reference commands)
@@ -116,6 +115,8 @@ const ERROR_DISMISS_MS = 5000;
 export default function FanController() {
   const [connected, setConnected] = useState(false);
   const [transport, setTransport] = useState<TransportKind>('ble');
+  /** Presets and controls of the connected board; the default covers direct Wi-Fi, which is SiWG917 only. */
+  const [activeProfile, setActiveProfile] = useState<BleProfile>(PM_BLE_PROFILE);
   /** null = not probed yet; false = old FW or Wi-Fi compiled out */
   const [wifiSupported, setWifiSupported] = useState<boolean | null>(null);
   /** Device Wi-Fi STA still associated (may remain up while UI uses BLE). */
@@ -143,6 +144,9 @@ export default function FanController() {
     raw: '',
     timestamp: Date.now(),
   });
+  /** Speed readout in whole rad/s: the set speed while the measured speed is close to it. */
+  const [shownSpeed, setShownSpeed] = useState(0);
+  const [wifiNoticeVisible, setWifiNoticeVisible] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<string>('Disconnected');
   const [error, setError] = useState<string | null>(null);
   const [customSpeedInput, setCustomSpeedInput] = useState('100');
@@ -165,11 +169,22 @@ export default function FanController() {
     timer: number;
   } | null>(null);
   /** Assemble BLE notify fragments into complete lines before WIFI: parsing. */
-  const bleRxLineBufRef = useRef('');
+  const rxLinesRef = useRef(new LineBuffer());
+  const modeTrackerRef = useRef(new ModeTracker());
 
   useEffect(() => {
     transportRef.current = transport;
   }, [transport]);
+
+  useEffect(() => {
+    if (!connected || wifiSupported !== false) return;
+    setWifiNoticeVisible(true);
+    const timer = window.setTimeout(() => setWifiNoticeVisible(false), WIFI_NOTICE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setWifiNoticeVisible(false);
+    };
+  }, [connected, wifiSupported]);
 
   const clearError = useCallback(() => {
     if (errorDismissTimerRef.current !== null) {
@@ -238,9 +253,12 @@ export default function FanController() {
     void wifiTransportRef.current?.disconnect();
     wifiTransportRef.current = null;
     telemetryParserRef.current.reset();
-    bleRxLineBufRef.current = '';
+    rxLinesRef.current.reset();
+    modeTrackerRef.current.reset();
+    setShownSpeed(0);
     setConnected(false);
     setTransport('ble');
+    setActiveProfile(PM_BLE_PROFILE);
     setWifiSupported(null);
     setDeviceWifiUp(false);
     setConnectionStatus('Disconnected');
@@ -285,13 +303,14 @@ export default function FanController() {
   const connectBluetooth = async (opts?: { fromWifi?: boolean }): Promise<boolean> => {
     const fromWifi = opts?.fromWifi === true;
     const keepWifiOnFailure = fromWifi || (transportRef.current === 'wifi' && wifiTransportRef.current != null);
+    let device: BluetoothDevice | undefined;
     try {
       clearError();
       intentionalDisconnectRef.current = false;
       setConnectionStatus('Scanning...');
 
       // Discover devices advertising the PM SPP service (current or legacy adv UUID)
-      const device = await navigator.bluetooth.requestDevice({
+      device = await navigator.bluetooth.requestDevice({
         filters: BLE_SERVICE_UUIDS.map((uuid) => ({ services: [uuid] })),
         optionalServices: BLE_SERVICE_UUIDS,
       });
@@ -306,7 +325,7 @@ export default function FanController() {
        */
       await new Promise((resolve) => window.setTimeout(resolve, fromWifi ? 400 : 50));
       setConnectionStatus('Discovering services…');
-      const { profile, characteristic } = await resolveBleProfile(server);
+      const { profile, characteristic } = await resolveBleProfile(server, device.name);
       addDebugMessage('info', `Matched ${profile.label} firmware (service ${profile.serviceUuid})`);
 
       deviceRef.current = device;
@@ -314,7 +333,9 @@ export default function FanController() {
 
       characteristicRef.current = characteristic;
       telemetryParserRef.current.reset();
-      bleRxLineBufRef.current = '';
+      rxLinesRef.current.reset();
+      modeTrackerRef.current.reset();
+      setShownSpeed(0);
       setTelemetryLive(false);
 
       // Register before enabling CCCD so the immediate firmware snapshot is not missed.
@@ -352,6 +373,7 @@ export default function FanController() {
       transportRef.current = 'ble';
       setConnected(true);
       setTransport('ble');
+      setActiveProfile(profile);
       setConnectionStatus('Connected via BLE');
       setCurrentMode('stop');
       setAutoShutoffEnabled(false);
@@ -365,12 +387,12 @@ export default function FanController() {
         raw: '',
         timestamp: Date.now(),
       });
-      if (fromWifi) {
-        setWifiSupported(true);
-      } else if (!profile.supportsWifi) {
+      if (!profile.supportsWifi) {
         /* This firmware has no `wifi` command at all — skip the probe instead of
          * sending the board a command it can only reject. */
         setWifiSupported(false);
+      } else if (fromWifi) {
+        setWifiSupported(true);
       } else {
         /*
          * Defer capability probe until after CCCD settle. Immediate wifi status
@@ -405,9 +427,10 @@ export default function FanController() {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'Connection failed';
       showError(errorMsg);
-      /* Tear down a half-open GATT so the next attempt is clean. */
+      /* Tear down a half-open GATT so the next attempt is clean. deviceRef is
+       * still empty when the board connected but matched no profile. */
       try {
-        const d = deviceRef.current;
+        const d = device ?? deviceRef.current;
         if (d?.gatt?.connected) {
           intentionalDisconnectRef.current = true;
           d.gatt.disconnect();
@@ -444,17 +467,9 @@ export default function FanController() {
   const applyTelemetry = (telemetry: MotorTelemetry) => {
     setTelemetryLive(true);
     setMotorState(telemetry);
-
-    const absSpeed = Math.abs(telemetry.speed);
-    if (telemetry.status === 'Stop' || absSpeed < 1) {
-      setCurrentMode('stop');
-      return;
-    }
-
-    const preset = MOTOR_PRESET_MODES.find(
-      (mode) => Math.abs(absSpeed - MOTOR_PRESET_RAD_S[mode]) <= MOTOR_PRESET_MATCH_RAD_S
-    );
-    setCurrentMode(preset ?? 'custom');
+    const { mode, setSpeed } = modeTrackerRef.current.update(telemetry, activeProfile.presetRadS);
+    setCurrentMode(mode);
+    setShownSpeed((shown) => steadySpeed(shown, telemetry, setSpeed));
   };
 
   /**
@@ -463,14 +478,7 @@ export default function FanController() {
    */
   const ingestTransportText = (text: string) => {
     /* BLE SPP notifies are ~20-byte chunks — reassemble lines before WIFI: parse. */
-    const combined = bleRxLineBufRef.current + text;
-    const parts = combined.split(/\r?\n/);
-    bleRxLineBufRef.current = parts.pop() ?? '';
-
-    for (const rawLine of parts) {
-      const line = rawLine.trim();
-      if (!line) continue;
-
+    for (const line of rxLinesRef.current.push(text)) {
       const wifiStatus = parseWifiStatusLine(line);
       if (wifiStatus && wifiStatusWaiterRef.current) {
         wifiStatusWaiterRef.current.resolve(line);
@@ -528,7 +536,7 @@ export default function FanController() {
     }
     const encoder = new TextEncoder();
     const data = encoder.encode(command + '\n');
-    addDebugMessage('sent', command);
+    addDebugMessage('sent', redactWifiCommand(command));
     /* Chunk to ≤20 bytes — long wifi connect lines exceed default ATT MTU. */
     await writeBleCharacteristicChunked(characteristicRef.current, data);
   };
@@ -626,10 +634,9 @@ export default function FanController() {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'Failed to send command';
       showError(errorMsg);
-      if (errorMsg.includes('disconnected') || errorMsg.includes('GATT')) {
-        setConnected(false);
-        setConnectionStatus('Disconnected');
-        characteristicRef.current = null;
+      /* A failed write alone does not mean the link is gone; keep Stop usable while it is up. */
+      if (transportRef.current === 'ble' && !deviceRef.current?.gatt?.connected) {
+        clearConnectionState();
       }
       return false;
     }
@@ -666,7 +673,7 @@ export default function FanController() {
   const attachWifiTransport = async (ip: string) => {
     const wifi = await WifiHttpTransport.probe(ip);
     telemetryParserRef.current.reset();
-    bleRxLineBufRef.current = '';
+    rxLinesRef.current.reset();
     setTelemetryLive(false);
     wifi.start(
       (chunk) => ingestTransportTextRef.current(chunk),
@@ -757,11 +764,17 @@ export default function FanController() {
       openWifiDirectDialog();
       return;
     }
+    const useStored = opts?.useStored ?? false;
+    const ssid = opts?.ssid?.trim() ?? '';
+    const psk = opts?.password ?? '';
+    const credentialError = useStored || !ssid ? null : wifiCredentialError(ssid, psk);
+    if (credentialError) {
+      showError(credentialError);
+      return;
+    }
     setSwitching(true);
     clearError();
     try {
-      const useStored = opts?.useStored ?? false;
-      const ssid = opts?.ssid?.trim() ?? '';
       const targetSsid = useStored
         ? (loadStoredWifiNetworks()[0]?.ssid?.trim() ?? '')
         : ssid;
@@ -788,15 +801,14 @@ export default function FanController() {
       } else if (hasProvision) {
         setConnectionStatus('Joining Wi-Fi…');
         const joiningWait = waitForWifiNotify(12000);
-        if (useStored) {
-          await sendBleRaw('wifi connect');
-        } else {
-          const psk = opts?.password ?? '';
-          await sendBleRaw(`wifi connect ${ssid} ${psk}`);
-          saveWifiNetwork({ ssid, password: opts?.password });
-          setStoredNetworks(loadStoredWifiNetworks());
-        }
+        await sendBleRaw(useStored ? 'wifi connect' : formatWifiConnectCmd(ssid, psk));
         status = await waitUntilWifiUp(joiningWait);
+        if (!useStored) {
+          /* Remember the name only after a successful join, and never the password. */
+          saveWifiNetwork(ssid);
+          setStoredNetworks(loadStoredWifiNetworks());
+          setWifiPassword('');
+        }
       } else if (status?.state !== 'up') {
         setWifiDialogOpen(true);
         setSwitching(false);
@@ -898,35 +910,38 @@ export default function FanController() {
    * Control motor mode — sends the command only.
    * Real-Time Telemetry is updated solely from BLE notifications after connect.
    */
-  const setMotorMode = async (mode: Exclude<MotorMode, 'custom'>) => {
-    const command = mode === 'stop' ? 'M0' : `M${MOTOR_PRESET_RAD_S[mode]}`;
+  const setMotorMode = async (mode: MotorMode, speed: number) => {
+    const command = mode === 'stop' ? activeProfile.stopCommand : `M${speed}`;
 
     // Highlight the pressed control; telemetry panel follows device notify stream.
+    const selection = modeTrackerRef.current.select(mode, speed);
     setCurrentMode(mode);
     clearError();
-    await sendCommand(command);
+    if (!(await sendCommand(command))) {
+      modeTrackerRef.current.cancel(selection);
+    }
   };
 
   /**
    * Set an arbitrary speed reference (rad/s) via legacy BLE M<n> (speed + start).
-   * Firmware range: -300..300 rad/s (M0 stops, M<n> sets speed + start; negative = reverse).
+   * Firmware range: -300..300 rad/s (0 stops, negative = reverse).
    */
   const setCustomSpeed = async () => {
-    const speed = Number.parseInt(customSpeedInput.trim(), 10);
-    if (
-      !Number.isFinite(speed)
-      || speed < MOTOR_SPEED_MIN_RAD_S
-      || speed > MOTOR_SPEED_MAX_RAD_S
-    ) {
+    const speed = parseSpeedInput(customSpeedInput);
+    if (speed === null || speed < MOTOR_SPEED_MIN_RAD_S || speed > MOTOR_SPEED_MAX_RAD_S) {
       showError(
-        `Enter a speed between ${MOTOR_SPEED_MIN_RAD_S} and ${MOTOR_SPEED_MAX_RAD_S} rad/s`
+        `Enter a whole number between ${MOTOR_SPEED_MIN_RAD_S} and ${MOTOR_SPEED_MAX_RAD_S} rad/s`
       );
       return;
     }
 
+    await setMotorMode(speed === 0 ? 'stop' : 'custom', speed);
+  };
+
+  /** Clear a latched fault (F). The motor then stays off until the next speed command. */
+  const clearFault = async () => {
     clearError();
-    setCurrentMode(speed === 0 ? 'stop' : 'custom');
-    await sendCommand(`M${speed}`);
+    await sendCommand('F');
   };
 
   /**
@@ -1081,7 +1096,7 @@ export default function FanController() {
             <strong>Wi-Fi</strong> if the device is already on the same LAN.
           </div>
         )}
-        {connected && wifiSupported === false && (
+        {wifiNoticeVisible && (
           <div className="max-w-4xl mx-auto mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-950">
             <div className="flex items-start gap-3">
               <AlertCircle className="w-5 h-5 text-amber-700 flex-shrink-0 mt-0.5" />
@@ -1238,7 +1253,7 @@ export default function FanController() {
                 <div className="space-y-4">
                   {/* Stop Button */}
                   <button
-                    onClick={() => setMotorMode('stop')}
+                    onClick={() => setMotorMode('stop', 0)}
                     disabled={!connected}
                     className={`w-full tech-button py-4 rounded-xl font-semibold transition-all ${
                       currentMode === 'stop'
@@ -1251,7 +1266,7 @@ export default function FanController() {
 
                   {/* Low Speed Button */}
                   <button
-                    onClick={() => setMotorMode('low')}
+                    onClick={() => setMotorMode('low', activeProfile.presetRadS.low)}
                     disabled={!connected}
                     className={`w-full tech-button py-4 rounded-xl font-semibold transition-all ${
                       currentMode === 'low'
@@ -1259,12 +1274,12 @@ export default function FanController() {
                         : 'bg-green-100 text-green-700 hover:bg-green-200'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
-                    <span className="text-lg">🌀</span> Low ({MOTOR_PRESET_RAD_S.low} rad/s)
+                    <span className="text-lg">🌀</span> Low ({activeProfile.presetRadS.low} rad/s)
                   </button>
 
                   {/* High Speed Button */}
                   <button
-                    onClick={() => setMotorMode('high')}
+                    onClick={() => setMotorMode('high', activeProfile.presetRadS.high)}
                     disabled={!connected}
                     className={`w-full tech-button py-4 rounded-xl font-semibold transition-all ${
                       currentMode === 'high'
@@ -1272,8 +1287,19 @@ export default function FanController() {
                         : 'bg-accent/10 text-accent hover:bg-accent/20'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
-                    <span className="text-lg">⚡</span> High ({MOTOR_PRESET_RAD_S.high} rad/s)
+                    <span className="text-lg">⚡</span> High ({activeProfile.presetRadS.high} rad/s)
                   </button>
+
+                  {/* Clear Fault Button */}
+                  {activeProfile.supportsClearFault && (
+                    <button
+                      onClick={() => void clearFault()}
+                      disabled={!connected}
+                      className="w-full tech-button py-4 rounded-xl font-semibold transition-all bg-red-100 text-red-700 hover:bg-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      Clear fault
+                    </button>
+                  )}
 
                   {/* Custom Speed */}
                   <div
@@ -1317,7 +1343,7 @@ export default function FanController() {
                       </Button>
                     </div>
                     <p className="mt-2 text-xs text-muted-foreground">
-                      Range {MOTOR_SPEED_MIN_RAD_S}–{MOTOR_SPEED_MAX_RAD_S} rad/s (negative = reverse, M0 = stop)
+                      Range {MOTOR_SPEED_MIN_RAD_S}–{MOTOR_SPEED_MAX_RAD_S} rad/s (negative = reverse, 0 = stop)
                     </p>
                   </div>
                 </div>
@@ -1335,7 +1361,7 @@ export default function FanController() {
                       aria-checked={autoShutoffEnabled}
                       aria-label="Auto-shutoff on sustained anomaly"
                       onClick={() => void toggleAutoShutoff()}
-                      disabled={!connected}
+                      disabled={!connected || !activeProfile.supportsAutoShutoff}
                       className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors ${
                         autoShutoffEnabled ? 'bg-accent' : 'bg-gray-300'
                       } disabled:cursor-not-allowed disabled:opacity-50`}
@@ -1350,9 +1376,11 @@ export default function FanController() {
                   <p className="text-xs text-muted-foreground">
                     {!connected
                       ? 'Connect to control auto-shutoff'
-                      : autoShutoffEnabled
-                        ? 'Auto-shutoff enabled — the motor stops itself on a sustained anomaly'
-                        : 'Auto-shutoff disabled — the motor keeps running through anomalies'}
+                      : !activeProfile.supportsAutoShutoff
+                        ? 'Not available on this firmware'
+                        : autoShutoffEnabled
+                          ? 'Auto-shutoff enabled — the motor stops itself on a sustained anomaly'
+                          : 'Auto-shutoff disabled — the motor keeps running through anomalies'}
                   </p>
                 </div>
               </div>
@@ -1402,10 +1430,10 @@ export default function FanController() {
                   <p className="text-sm font-medium text-muted-foreground mb-2">Speed</p>
                   <div className="bg-secondary/50 rounded-lg p-4">
                     <p className="text-3xl font-mono font-bold text-accent">
-                      {telemetryLive ? `${motorState.rpm.toFixed(0)} RPM` : '— RPM'}
+                      {telemetryLive ? `${radSToRpm(shownSpeed).toFixed(0)} RPM` : '— RPM'}
                     </p>
                     <p className="text-xs text-muted-foreground mt-1">
-                      {telemetryLive ? `${motorState.speed.toFixed(2)} rad/s` : '— rad/s'}
+                      {telemetryLive ? `${shownSpeed.toFixed(0)} rad/s` : '— rad/s'}
                     </p>
                   </div>
                 </div>
@@ -1641,12 +1669,7 @@ export default function FanController() {
                       <select
                         className="w-full rounded-lg border border-border px-3 py-2 text-sm"
                         value={wifiSsid}
-                        onChange={(e) => {
-                          const ssid = e.target.value;
-                          setWifiSsid(ssid);
-                          const match = storedNetworks.find((n) => n.ssid === ssid);
-                          if (match?.password) setWifiPassword(match.password);
-                        }}
+                        onChange={(e) => setWifiSsid(e.target.value)}
                       >
                         <option value="">Select stored SSID…</option>
                         {storedNetworks.map((n) => (

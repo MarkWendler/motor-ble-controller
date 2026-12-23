@@ -58,31 +58,62 @@ export async function writeBleCharacteristic(
   return 'withResponse';
 }
 
+/** Last queued write per characteristic, so a command never starts inside another one. */
+const pendingWrites = new WeakMap<BleCharacteristicLike, Promise<BleWriteMode>>();
+
+/** Characteristics whose last command failed part-way, leaving half a line on the board. */
+const unfinishedLines = new WeakSet<BleCharacteristicLike>();
+
 /**
  * Write a full SPP payload in ≤20-byte chunks. Firmware reassembles until '\\n',
  * so long commands like `wifi connect <ssid> <psk>` must be split or the GATT
  * write is rejected / truncated at the default ATT MTU.
+ *
+ * Calls on the same characteristic run one at a time, in order. A failed write
+ * rejects for its own caller only and does not block the next one.
  */
-export async function writeBleCharacteristicChunked(
+export function writeBleCharacteristicChunked(
   characteristic: BleCharacteristicLike,
   data: BufferSource,
   chunkLen = BLE_SPP_CHUNK_LEN
 ): Promise<BleWriteMode> {
+  const writeNow = () => writeChunks(characteristic, data, chunkLen);
+  const previous = pendingWrites.get(characteristic);
+  const write = previous ? previous.then(writeNow, writeNow) : writeNow();
+  pendingWrites.set(characteristic, write);
+  return write;
+}
+
+async function writeChunks(
+  characteristic: BleCharacteristicLike,
+  data: BufferSource,
+  chunkLen: number
+): Promise<BleWriteMode> {
   const bytes = toUint8Array(data);
   if (bytes.length === 0) {
     return 'withoutResponse';
+  }
+  if (unfinishedLines.has(characteristic)) {
+    /* End the leftover half line first, or it would swallow this command (even Stop). */
+    await writeBleCharacteristic(characteristic, new TextEncoder().encode('\n'));
+    unfinishedLines.delete(characteristic);
   }
   if (bytes.length <= chunkLen) {
     return writeBleCharacteristic(characteristic, bytes);
   }
 
   let mode: BleWriteMode = 'withoutResponse';
-  for (let offset = 0; offset < bytes.length; offset += chunkLen) {
-    const end = Math.min(offset + chunkLen, bytes.length);
-    mode = await writeBleCharacteristic(characteristic, bytes.slice(offset, end));
-    if (end < bytes.length) {
-      await new Promise((r) => window.setTimeout(r, 15));
+  try {
+    for (let offset = 0; offset < bytes.length; offset += chunkLen) {
+      const end = Math.min(offset + chunkLen, bytes.length);
+      mode = await writeBleCharacteristic(characteristic, bytes.slice(offset, end));
+      if (end < bytes.length) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
     }
+  } catch (err) {
+    unfinishedLines.add(characteristic);
+    throw err;
   }
   return mode;
 }

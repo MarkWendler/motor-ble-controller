@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   BLE_SERVICE_UUIDS,
   LEGACY_BLE_PROFILE,
+  MG26_BLE_PROFILE,
   PM_BLE_PROFILE,
   resolveBleProfile,
   type GattServerLike,
@@ -131,5 +132,58 @@ describe('resolveBleProfile', () => {
   it('only advertises Wi-Fi support for the firmware that implements it', () => {
     expect(PM_BLE_PROFILE.supportsWifi).toBe(true);
     expect(LEGACY_BLE_PROFILE.supportsWifi).toBe(false);
+    expect(MG26_BLE_PROFILE.supportsWifi).toBe(false);
+  });
+});
+
+describe('MG26 detection', () => {
+  /** Name set in the MG26 firmware's GATT configuration. */
+  const MG26_NAME = 'Motor Control Demo';
+
+  it('resolves an MG26 by name without probing', async () => {
+    const { server, probes } = fakeBoard(legacyBoard);
+    const { profile, characteristic } = await resolveBleProfile(server, MG26_NAME);
+
+    expect(profile.id).toBe('mg26');
+    expect(characteristic.uuid).toBe(MG26_BLE_PROFILE.characteristicUuid);
+    expect(probes).toEqual([]);
+  });
+
+  it.each([undefined, '', 'motor_a1b2c3'])('treats the name %j as an MG24', async (name) => {
+    const { server } = fakeBoard(legacyBoard);
+    const { profile } = await resolveBleProfile(server, name);
+
+    expect(profile.id).toBe('mg24');
+  });
+
+  it('keeps a SiWG917 on its own profile when it has the same name', async () => {
+    const { server } = fakeBoard(pmBoard);
+    const { profile } = await resolveBleProfile(server, MG26_NAME);
+
+    expect(profile.id).toBe('pm');
+  });
+
+  it('still recognises an MG26 when the stack cannot enumerate services', async () => {
+    const { server } = fakeBoard(legacyBoard, { canEnumerate: false });
+    const { profile } = await resolveBleProfile(server, MG26_NAME);
+
+    expect(profile.id).toBe('mg26');
+  });
+
+  it('gives each board only the controls its firmware has', () => {
+    expect(MG26_BLE_PROFILE).toMatchObject({
+      presetRadS: { low: 100, high: 250 },
+      stopCommand: 'E0',
+      supportsAutoShutoff: false,
+      supportsClearFault: true,
+    });
+    for (const profile of [PM_BLE_PROFILE, LEGACY_BLE_PROFILE]) {
+      expect(profile).toMatchObject({
+        presetRadS: { low: 30, high: 50 },
+        stopCommand: 'M0',
+        supportsAutoShutoff: true,
+        supportsClearFault: false,
+      });
+    }
   });
 });

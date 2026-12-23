@@ -47,13 +47,21 @@ export function isAnomalyDetectionActive(mode: DetectionMode | null): boolean {
   return mode !== 'audio';
 }
 
-/** Complete telemetry frame with discrete anomaly state. */
-const TELEMETRY_STATE_FRAME_RE =
-  /Motor:\s*(Running|Stop|Error)\s+Speed:\s*([-+]?\d+(?:\.\d+)?)\s+Anomaly:\s*(NORMAL|SLOWED|BLOCKED)(?:\s+mode:\s*(imu|audio))?/i;
+/** Telemetry frame with a discrete anomaly state (group 3) or a percentage (group 4). */
+const TELEMETRY_FRAME_RE =
+  /Motor:\s*(Running|Stop|Error)\s+Speed:\s*([-+]?\d+(?:\.\d+)?)\s+Anomaly:\s*(?:(NORMAL|SLOWED|BLOCKED)|(\d+)\s*%)(?:\s+mode:\s*(imu|audio))?/i;
 
-/** Legacy percentage-based frames (pre–three-state BLE format). */
-const TELEMETRY_PERCENT_FRAME_RE =
-  /Motor:\s*(Running|Stop|Error)\s+Speed:\s*([-+]?\d+(?:\.\d+)?)\s+Anomaly:\s*(\d+)\s*%(?:\s+mode:\s*(imu|audio))?/i;
+/**
+ * The same frame inside a stream. It counts only once its line has ended or the
+ * next frame has begun, otherwise a `mode:` suffix still in flight would be lost.
+ */
+const TELEMETRY_STREAM_FRAME_RE = new RegExp(
+  `${TELEMETRY_FRAME_RE.source}(?=[^\\n]*(?:\\n|Motor:))`,
+  'gi'
+);
+
+/** Setpoints stop at 300 rad/s, but the measured speed can overshoot them. */
+const MAX_REPORTED_SPEED_RAD_S = 400;
 
 /** Score at or above which the fan counts as slowed, then as blocked. */
 export const ANOMALY_SLOWED_SCORE = 40;
@@ -69,18 +77,20 @@ export function percentToAnomalyState(percent: number): AnomalyState {
   return 'NORMAL';
 }
 
-function normalizeAnomalyState(raw: string): AnomalyState | null {
-  const upper = raw.trim().toUpperCase();
-  if (upper === 'NORMAL' || upper === 'SLOWED' || upper === 'BLOCKED') {
-    return upper;
-  }
-  return null;
+function normalizeStatus(raw: string): MotorTelemetry['status'] {
+  const lower = raw.toLowerCase();
+  return lower === 'running' ? 'Running' : lower === 'stop' ? 'Stop' : 'Error';
 }
 
 function normalizeDetectionMode(raw: string | undefined): DetectionMode | null {
   if (!raw) return null;
   const lower = raw.trim().toLowerCase();
   return lower === 'imu' || lower === 'audio' ? lower : null;
+}
+
+/** RPM magnitude for a signed speed in rad/s. */
+export function radSToRpm(speed: number): number {
+  return (Math.abs(speed) * 60) / (2 * Math.PI);
 }
 
 function buildTelemetry(
@@ -91,23 +101,16 @@ function buildTelemetry(
   detectionMode: DetectionMode | null,
   raw: string
 ): MotorTelemetry | null {
-  if (!['Running', 'Stop', 'Error'].includes(status)) {
-    console.warn('[Telemetry] Invalid status:', status);
-    return null;
-  }
-
   // Firmware reports signed rad/s; reject only out-of-range magnitudes.
-  if (isNaN(speed) || Math.abs(speed) > 300) {
+  if (isNaN(speed) || Math.abs(speed) > MAX_REPORTED_SPEED_RAD_S) {
     console.warn('[Telemetry] Invalid speed:', speed);
     return null;
   }
 
-  const rpm = (Math.abs(speed) * 60) / (2 * Math.PI);
-
   return {
     status,
     speed,
-    rpm,
+    rpm: radSToRpm(speed),
     anomaly,
     anomalyScore,
     detectionMode,
@@ -123,45 +126,33 @@ export function parseTelemetry(message: string): MotorTelemetry | null {
   try {
     const line = message.trim();
 
-    const stateMatch = line.match(TELEMETRY_STATE_FRAME_RE);
-    if (stateMatch) {
-      const status = stateMatch[1] as 'Running' | 'Stop' | 'Error';
-      const speed = parseFloat(stateMatch[2]);
-      const anomaly = normalizeAnomalyState(stateMatch[3]);
-      if (!anomaly) {
-        return null;
-      }
-      return buildTelemetry(
-        status,
-        speed,
-        anomaly,
-        null,
-        normalizeDetectionMode(stateMatch[4]),
-        line
-      );
+    const match = line.match(TELEMETRY_FRAME_RE);
+    if (!match) {
+      console.warn('[Telemetry] Message does not match expected format:', line);
+      return null;
     }
 
-    const percentMatch = line.match(TELEMETRY_PERCENT_FRAME_RE);
-    if (percentMatch) {
-      const status = percentMatch[1] as 'Running' | 'Stop' | 'Error';
-      const speed = parseFloat(percentMatch[2]);
-      const anomalyPercentage = parseInt(percentMatch[3], 10);
-      if (isNaN(anomalyPercentage) || anomalyPercentage < 0 || anomalyPercentage > 100) {
-        console.warn('[Telemetry] Invalid anomaly percentage:', anomalyPercentage);
-        return null;
-      }
-      return buildTelemetry(
-        status,
-        speed,
-        percentToAnomalyState(anomalyPercentage),
-        anomalyPercentage,
-        normalizeDetectionMode(percentMatch[4]),
-        line
-      );
+    const status = normalizeStatus(match[1]);
+    const speed = parseFloat(match[2]);
+    const detectionMode = normalizeDetectionMode(match[5]);
+    if (match[3]) {
+      const anomaly = match[3].toUpperCase() as AnomalyState;
+      return buildTelemetry(status, speed, anomaly, null, detectionMode, line);
     }
 
-    console.warn('[Telemetry] Message does not match expected format:', line);
-    return null;
+    const anomalyPercentage = parseInt(match[4], 10);
+    if (anomalyPercentage > 100) {
+      console.warn('[Telemetry] Invalid anomaly percentage:', anomalyPercentage);
+      return null;
+    }
+    return buildTelemetry(
+      status,
+      speed,
+      percentToAnomalyState(anomalyPercentage),
+      anomalyPercentage,
+      detectionMode,
+      line
+    );
   } catch (error) {
     console.error('[Telemetry] Parse error:', error);
     return null;
@@ -180,27 +171,20 @@ export class TelemetryStreamParser {
 
     this.buffer += str;
 
-    const patterns = [TELEMETRY_STATE_FRAME_RE, TELEMETRY_PERCENT_FRAME_RE];
     let lastEnd = 0;
-
-    for (const pattern of patterns) {
-      const re = new RegExp(pattern.source, 'gi');
-      let match: RegExpExecArray | null;
-
-      while ((match = re.exec(this.buffer)) !== null) {
-        const telemetry = parseTelemetry(match[0]);
-        if (telemetry) {
-          frames.push(telemetry);
-        }
-        lastEnd = Math.max(lastEnd, match.index + match[0].length);
+    for (const match of Array.from(this.buffer.matchAll(TELEMETRY_STREAM_FRAME_RE))) {
+      const telemetry = parseTelemetry(match[0]);
+      if (telemetry) {
+        frames.push(telemetry);
       }
+      lastEnd = match.index! + match[0].length;
     }
 
     if (lastEnd > 0) {
       this.buffer = this.buffer.slice(lastEnd);
     }
 
-    const motorIdx = this.buffer.indexOf('Motor:');
+    const motorIdx = this.buffer.search(/Motor:/i);
     if (motorIdx > 0) {
       this.buffer = this.buffer.slice(motorIdx);
     } else if (motorIdx < 0 && this.buffer.length > 64) {
@@ -243,8 +227,7 @@ export function createTestTelemetry(
 }
 
 export function isValidTelemetryFormat(message: string): boolean {
-  const line = message.trim();
-  return TELEMETRY_STATE_FRAME_RE.test(line) || TELEMETRY_PERCENT_FRAME_RE.test(line);
+  return TELEMETRY_FRAME_RE.test(message);
 }
 
 export function anomalyLabel(anomaly: AnomalyState): string {

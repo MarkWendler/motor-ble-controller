@@ -115,4 +115,51 @@ describe('TelemetryStreamParser', () => {
 
     expect(frames.map((frame) => frame.anomalyScore)).toEqual([12, null]);
   });
+
+  it('keeps frames in the order they arrived when one chunk mixes the formats', () => {
+    const frames = new TelemetryStreamParser().feed(
+      'Motor: Running  Speed: 30.00 Anomaly: 12%\n' +
+        'Motor: Running  Speed: 40.00 Anomaly: NORMAL\n' +
+        'Motor: Running  Speed: 50.00 Anomaly: 20%\n'
+    );
+
+    expect(frames.map((frame) => frame.speed)).toEqual([30, 40, 50]);
+  });
+
+  it('waits for a mode suffix that arrives in a later chunk', () => {
+    const parser = new TelemetryStreamParser();
+
+    expect(parser.feed('Motor: Running  Speed: 30.00 Anomaly: 12%')).toEqual([]);
+    expect(parser.feed(' mode: au')).toEqual([]);
+    expect(parser.feed('dio\n').map((frame) => frame.detectionMode)).toEqual(['audio']);
+  });
+
+  it('releases a frame that lost its line ending once the next one starts', () => {
+    const parser = new TelemetryStreamParser();
+    parser.feed('Motor: Running  Speed: 30.00 Anomaly: NORMAL');
+
+    expect(parser.feed('Motor: Running  Spe').map((frame) => frame.speed)).toEqual([30]);
+    expect(parser.feed('ed: 31.00 Anomaly: NORMAL\n').map((frame) => frame.speed)).toEqual([31]);
+  });
+
+  it('skips a frame that was cut off by another message', () => {
+    const frames = new TelemetryStreamParser().feed(
+      'Motor: Running  SpeWIFI: DOWN\nMotor: Stop  Speed: 0.00 Anomaly: NORMAL\n'
+    );
+
+    expect(frames.map((frame) => frame.status)).toEqual(['Stop']);
+  });
+});
+
+describe('tolerant reading', () => {
+  it('accepts any letter case and reports the usual spelling', () => {
+    const [frame] = new TelemetryStreamParser().feed('motor: RUNNING  speed: 30.00 anomaly: slowed\n');
+
+    expect(frame).toMatchObject({ status: 'Running', anomaly: 'SLOWED' });
+  });
+
+  it('accepts overshoot above the 300 rad/s setpoint limit, but not nonsense', () => {
+    expect(parseTelemetry('Motor: Running  Speed: -312.40 Anomaly: NORMAL')?.speed).toBe(-312.4);
+    expect(parseTelemetry('Motor: Running  Speed: 3000.00 Anomaly: NORMAL')).toBeNull();
+  });
 });

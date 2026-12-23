@@ -3,6 +3,15 @@ export type WifiDeviceStatus =
   | { state: 'joining'; ssid?: string }
   | { state: 'up'; ip: string; ssid?: string };
 
+/** SSID is the last field on a status line and may contain spaces, quoted or not. */
+function parseSsidField(line: string): string | undefined {
+  const quoted = line.match(/\bssid="((?:\\.|[^"\\])*)"/)?.[1];
+  if (quoted !== undefined) {
+    return quoted.replace(/\\([\\"])/g, '$1');
+  }
+  return line.match(/\bssid=(.*)$/)?.[1].trim() || undefined;
+}
+
 /**
  * Parse firmware WIFI: status lines from BLE notify / HTTP /status.
  * Examples:
@@ -10,14 +19,17 @@ export type WifiDeviceStatus =
  *   WIFI: DOWN stored=1 err=0x...
  *   WIFI: JOINING ssid=MyAP
  *   WIFI: UP ip=192.168.1.10 ssid=MyAP
+ *   WIFI: UP ip=192.168.1.10 ssid=My home AP
  */
 export function parseWifiStatusLine(text: string): WifiDeviceStatus | null {
-  const line = text.trim();
+  /* A reply can interrupt a telemetry frame mid-line; skip the abandoned fragment. */
+  const line = text.trim().replace(/^Motor:.*?(?=WIFI:)/i, '');
   if (!line.startsWith('WIFI:')) return null;
 
   if (/\bUP\b/.test(line)) {
-    const ip = line.match(/ip=([0-9.]+)/)?.[1] ?? '';
-    const ssid = line.match(/ssid=([^\s]+)/)?.[1];
+    /* Require all four octets: a cut-off reply must not yield a wrong address. */
+    const ip = line.match(/\bip=(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])/)?.[1] ?? '';
+    const ssid = parseSsidField(line);
     /* Require a real IPv4 — empty/0.0.0.0 is not usable for HTTP telemetry. */
     if (!ip || ip === '0.0.0.0') {
       return { state: 'joining', ssid };
@@ -25,8 +37,7 @@ export function parseWifiStatusLine(text: string): WifiDeviceStatus | null {
     return { state: 'up', ip, ssid };
   }
   if (/\bJOINING\b/.test(line) || /\bDISCONNECTING\b/.test(line)) {
-    const ssid = line.match(/ssid=([^\s]+)/)?.[1];
-    return { state: 'joining', ssid };
+    return { state: 'joining', ssid: parseSsidField(line) };
   }
   if (/\bDOWN\b/.test(line) || /\bERR\b/.test(line)) {
     return {
