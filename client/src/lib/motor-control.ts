@@ -6,6 +6,9 @@ export type MotorMode = 'stop' | MotorPresetMode | 'custom';
 
 type MotorReading = Pick<MotorTelemetry, 'status' | 'speed'>;
 
+/** The active control and its speed in rad/s, or null when the set speed is unknown. */
+export type MotorSelection = { mode: MotorMode; setSpeed: number | null };
+
 const MOTOR_PRESET_MODES: MotorPresetMode[] = ['low', 'high'];
 
 /** How close reported speed must be to a preset for that button to light up. */
@@ -14,24 +17,25 @@ const MOTOR_PRESET_MATCH_RAD_S = 5;
 /** How long the board may contradict the last command before the buttons follow the board. */
 export const MODE_MISMATCH_MS = 3000;
 
-/** Reported speed may wander this far before the readout follows it. */
+/** Within this distance of the set speed, the readout shows the set speed itself. */
 export const SPEED_DISPLAY_TOLERANCE_RAD_S = 3;
 
-/** Best guess of the mode from telemetry alone, for a motor this page did not start. */
-function observedMode(reading: MotorReading, presetRadS: BleProfile['presetRadS']): MotorMode {
+/** Best guess of mode and set speed from telemetry alone, for a motor this page did not start. */
+function observe(reading: MotorReading, presetRadS: BleProfile['presetRadS']): MotorSelection {
   const absSpeed = Math.abs(reading.speed);
   if (reading.status === 'Stop' || absSpeed < 1) {
-    return 'stop';
+    return { mode: 'stop', setSpeed: 0 };
   }
-  return (
-    MOTOR_PRESET_MODES.find(
-      (mode) => Math.abs(absSpeed - presetRadS[mode]) <= MOTOR_PRESET_MATCH_RAD_S
-    ) ?? 'custom'
+  const preset = MOTOR_PRESET_MODES.find(
+    (mode) => Math.abs(absSpeed - presetRadS[mode]) <= MOTOR_PRESET_MATCH_RAD_S
   );
+  return preset
+    ? { mode: preset, setSpeed: Math.sign(reading.speed) * presetRadS[preset] }
+    : { mode: 'custom', setSpeed: null };
 }
 
 /**
- * Decides which control button is highlighted.
+ * Decides which control button is highlighted, and which speed counts as set.
  *
  * The last command wins while the board agrees on running versus stopped, so
  * the highlight does not jump around while the speed ramps or sags. Telemetry
@@ -39,12 +43,12 @@ function observedMode(reading: MotorReading, presetRadS: BleProfile['presetRadS'
  * (fault, auto-shutoff, or a command from another interface).
  */
 export class ModeTracker {
-  private commanded: { mode: MotorMode } | null = null;
+  private commanded: MotorSelection | null = null;
   private mismatchSince: number | null = null;
 
   /** Record a command. Pass the returned handle to cancel() if the send fails. */
-  select(mode: MotorMode): object {
-    this.commanded = { mode };
+  select(mode: MotorMode, setSpeed: number): object {
+    this.commanded = { mode, setSpeed };
     this.mismatchSince = null;
     return this.commanded;
   }
@@ -65,30 +69,39 @@ export class ModeTracker {
     reading: MotorReading,
     presetRadS: BleProfile['presetRadS'],
     now = Date.now()
-  ): MotorMode {
+  ): MotorSelection {
     if (this.commanded) {
-      const { mode } = this.commanded;
-      if ((reading.status === 'Running') === (mode !== 'stop')) {
+      const { commanded } = this;
+      if ((reading.status === 'Running') === (commanded.mode !== 'stop')) {
         this.mismatchSince = null;
-        return mode;
+        return commanded;
       }
       this.mismatchSince ??= now;
       if (now - this.mismatchSince < MODE_MISMATCH_MS) {
-        return mode;
+        return commanded;
       }
       this.reset();
     }
-    return observedMode(reading, presetRadS);
+    return observe(reading, presetRadS);
   }
 }
 
-/** Next value for the speed readout: whole rad/s, held while the speed only fluctuates. */
-export function steadySpeed(shown: number, reading: MotorReading): number {
+/**
+ * Next value for the speed readout, in whole rad/s. Shows the set speed while the
+ * reading is close to it, and the measured speed otherwise. When the set speed is
+ * unknown, the shown value is held while the reading only fluctuates around it.
+ */
+export function steadySpeed(
+  shown: number,
+  reading: MotorReading,
+  setSpeed: number | null
+): number {
+  const reference = setSpeed ?? shown;
   const settled =
     reading.status === 'Running' &&
     reading.speed !== 0 &&
-    Math.abs(reading.speed - shown) < SPEED_DISPLAY_TOLERANCE_RAD_S;
-  return settled ? shown : Math.round(reading.speed);
+    Math.abs(reading.speed - reference) <= SPEED_DISPLAY_TOLERANCE_RAD_S;
+  return settled ? reference : Math.round(reading.speed);
 }
 
 /** Whole rad/s from the custom speed field, or null. Decimals are refused, not cut off. */

@@ -144,7 +144,7 @@ export default function FanController() {
     raw: '',
     timestamp: Date.now(),
   });
-  /** Speed readout in whole rad/s, held steady while the measured speed only fluctuates. */
+  /** Speed readout in whole rad/s: the set speed while the measured speed is close to it. */
   const [shownSpeed, setShownSpeed] = useState(0);
   const [wifiNoticeVisible, setWifiNoticeVisible] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<string>('Disconnected');
@@ -467,8 +467,9 @@ export default function FanController() {
   const applyTelemetry = (telemetry: MotorTelemetry) => {
     setTelemetryLive(true);
     setMotorState(telemetry);
-    setShownSpeed((shown) => steadySpeed(shown, telemetry));
-    setCurrentMode(modeTrackerRef.current.update(telemetry, activeProfile.presetRadS));
+    const { mode, setSpeed } = modeTrackerRef.current.update(telemetry, activeProfile.presetRadS);
+    setCurrentMode(mode);
+    setShownSpeed((shown) => steadySpeed(shown, telemetry, setSpeed));
   };
 
   /**
@@ -913,7 +914,7 @@ export default function FanController() {
     const command = mode === 'stop' ? activeProfile.stopCommand : `M${speed}`;
 
     // Highlight the pressed control; telemetry panel follows device notify stream.
-    const selection = modeTrackerRef.current.select(mode);
+    const selection = modeTrackerRef.current.select(mode, speed);
     setCurrentMode(mode);
     clearError();
     if (!(await sendCommand(command))) {

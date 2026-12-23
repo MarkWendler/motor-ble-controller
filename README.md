@@ -25,7 +25,7 @@ The highlighted button is the last command sent, so it stays put while the motor
 
 ### Real-Time Telemetry Display
 - **Motor Status:** Running, Stop, or Error states with LED indicator
-- **Speed Display:** Shows both RPM and rad/sec in real-time, as whole numbers that only move once the speed changes by 3 rad/sec or more (the debug console shows the exact values)
+- **Speed Display:** Shows both RPM and rad/sec in real-time, as whole numbers. While the measured speed is within 3 rad/sec of the set speed, the set speed is shown (the debug console shows the exact values)
 - **Anomaly Detection:** AI/ML anomaly state, plus the 0–100 score and meter when the firmware reports one
 - **Connection Status:** Live Bluetooth connection indicator
 
