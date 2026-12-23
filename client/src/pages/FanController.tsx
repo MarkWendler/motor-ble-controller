@@ -2,7 +2,12 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { Bluetooth, AlertCircle, AudioLines, CheckCircle2, Zap, Power, Wifi } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DebugConsole, type DebugMessage } from '@/components/DebugConsole';
-import { BLE_SERVICE_UUIDS, resolveBleProfile } from '@/lib/ble-profiles';
+import {
+  BLE_SERVICE_UUIDS,
+  PM_BLE_PROFILE,
+  resolveBleProfile,
+  type BleProfile,
+} from '@/lib/ble-profiles';
 import { writeBleCharacteristicChunked } from '@/lib/ble-write';
 import {
   TelemetryStreamParser,
@@ -33,6 +38,7 @@ declare global {
     services?: (string | number)[];
   }
   interface BluetoothDevice {
+    name?: string;
     gatt?: BluetoothRemoteGATTServer;
     addEventListener(type: 'gattserverdisconnected', listener: () => void): void;
     removeEventListener(type: 'gattserverdisconnected', listener: () => void): void;
@@ -73,12 +79,6 @@ const MOTOR_SPEED_MAX_RAD_S = 300;
 
 type MotorPresetMode = 'low' | 'high';
 
-/** Preset setpoints in rad/s. Button labels read from here so they cannot drift from the command. */
-const MOTOR_PRESET_RAD_S: Record<MotorPresetMode, number> = {
-  low: 30,
-  high: 50,
-};
-
 const MOTOR_PRESET_MODES: MotorPresetMode[] = ['low', 'high'];
 
 /** How close reported speed must be to a preset for that button to light up. */
@@ -116,6 +116,8 @@ const ERROR_DISMISS_MS = 5000;
 export default function FanController() {
   const [connected, setConnected] = useState(false);
   const [transport, setTransport] = useState<TransportKind>('ble');
+  /** Presets and controls of the connected board; the default covers direct Wi-Fi, which is SiWG917 only. */
+  const [activeProfile, setActiveProfile] = useState<BleProfile>(PM_BLE_PROFILE);
   /** null = not probed yet; false = old FW or Wi-Fi compiled out */
   const [wifiSupported, setWifiSupported] = useState<boolean | null>(null);
   /** Device Wi-Fi STA still associated (may remain up while UI uses BLE). */
@@ -241,6 +243,7 @@ export default function FanController() {
     bleRxLineBufRef.current = '';
     setConnected(false);
     setTransport('ble');
+    setActiveProfile(PM_BLE_PROFILE);
     setWifiSupported(null);
     setDeviceWifiUp(false);
     setConnectionStatus('Disconnected');
@@ -306,7 +309,7 @@ export default function FanController() {
        */
       await new Promise((resolve) => window.setTimeout(resolve, fromWifi ? 400 : 50));
       setConnectionStatus('Discovering services…');
-      const { profile, characteristic } = await resolveBleProfile(server);
+      const { profile, characteristic } = await resolveBleProfile(server, device.name);
       addDebugMessage('info', `Matched ${profile.label} firmware (service ${profile.serviceUuid})`);
 
       deviceRef.current = device;
@@ -352,6 +355,7 @@ export default function FanController() {
       transportRef.current = 'ble';
       setConnected(true);
       setTransport('ble');
+      setActiveProfile(profile);
       setConnectionStatus('Connected via BLE');
       setCurrentMode('stop');
       setAutoShutoffEnabled(false);
@@ -365,12 +369,12 @@ export default function FanController() {
         raw: '',
         timestamp: Date.now(),
       });
-      if (fromWifi) {
-        setWifiSupported(true);
-      } else if (!profile.supportsWifi) {
+      if (!profile.supportsWifi) {
         /* This firmware has no `wifi` command at all — skip the probe instead of
          * sending the board a command it can only reject. */
         setWifiSupported(false);
+      } else if (fromWifi) {
+        setWifiSupported(true);
       } else {
         /*
          * Defer capability probe until after CCCD settle. Immediate wifi status
@@ -452,7 +456,7 @@ export default function FanController() {
     }
 
     const preset = MOTOR_PRESET_MODES.find(
-      (mode) => Math.abs(absSpeed - MOTOR_PRESET_RAD_S[mode]) <= MOTOR_PRESET_MATCH_RAD_S
+      (mode) => Math.abs(absSpeed - activeProfile.presetRadS[mode]) <= MOTOR_PRESET_MATCH_RAD_S
     );
     setCurrentMode(preset ?? 'custom');
   };
@@ -626,10 +630,9 @@ export default function FanController() {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'Failed to send command';
       showError(errorMsg);
-      if (errorMsg.includes('disconnected') || errorMsg.includes('GATT')) {
-        setConnected(false);
-        setConnectionStatus('Disconnected');
-        characteristicRef.current = null;
+      /* A failed write alone does not mean the link is gone; keep Stop usable while it is up. */
+      if (transportRef.current === 'ble' && !deviceRef.current?.gatt?.connected) {
+        clearConnectionState();
       }
       return false;
     }
@@ -899,7 +902,7 @@ export default function FanController() {
    * Real-Time Telemetry is updated solely from BLE notifications after connect.
    */
   const setMotorMode = async (mode: Exclude<MotorMode, 'custom'>) => {
-    const command = mode === 'stop' ? 'M0' : `M${MOTOR_PRESET_RAD_S[mode]}`;
+    const command = mode === 'stop' ? 'M0' : `M${activeProfile.presetRadS[mode]}`;
 
     // Highlight the pressed control; telemetry panel follows device notify stream.
     setCurrentMode(mode);
@@ -927,6 +930,12 @@ export default function FanController() {
     clearError();
     setCurrentMode(speed === 0 ? 'stop' : 'custom');
     await sendCommand(`M${speed}`);
+  };
+
+  /** Clear a latched fault (F). The motor then stays off until the next speed command. */
+  const clearFault = async () => {
+    clearError();
+    await sendCommand('F');
   };
 
   /**
@@ -1259,7 +1268,7 @@ export default function FanController() {
                         : 'bg-green-100 text-green-700 hover:bg-green-200'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
-                    <span className="text-lg">🌀</span> Low ({MOTOR_PRESET_RAD_S.low} rad/s)
+                    <span className="text-lg">🌀</span> Low ({activeProfile.presetRadS.low} rad/s)
                   </button>
 
                   {/* High Speed Button */}
@@ -1272,8 +1281,19 @@ export default function FanController() {
                         : 'bg-accent/10 text-accent hover:bg-accent/20'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
-                    <span className="text-lg">⚡</span> High ({MOTOR_PRESET_RAD_S.high} rad/s)
+                    <span className="text-lg">⚡</span> High ({activeProfile.presetRadS.high} rad/s)
                   </button>
+
+                  {/* Clear Fault Button */}
+                  {activeProfile.supportsClearFault && (
+                    <button
+                      onClick={() => void clearFault()}
+                      disabled={!connected}
+                      className="w-full tech-button py-4 rounded-xl font-semibold transition-all bg-red-100 text-red-700 hover:bg-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      Clear fault
+                    </button>
+                  )}
 
                   {/* Custom Speed */}
                   <div
@@ -1335,7 +1355,7 @@ export default function FanController() {
                       aria-checked={autoShutoffEnabled}
                       aria-label="Auto-shutoff on sustained anomaly"
                       onClick={() => void toggleAutoShutoff()}
-                      disabled={!connected}
+                      disabled={!connected || !activeProfile.supportsAutoShutoff}
                       className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors ${
                         autoShutoffEnabled ? 'bg-accent' : 'bg-gray-300'
                       } disabled:cursor-not-allowed disabled:opacity-50`}
@@ -1350,9 +1370,11 @@ export default function FanController() {
                   <p className="text-xs text-muted-foreground">
                     {!connected
                       ? 'Connect to control auto-shutoff'
-                      : autoShutoffEnabled
-                        ? 'Auto-shutoff enabled — the motor stops itself on a sustained anomaly'
-                        : 'Auto-shutoff disabled — the motor keeps running through anomalies'}
+                      : !activeProfile.supportsAutoShutoff
+                        ? 'Not available on this firmware'
+                        : autoShutoffEnabled
+                          ? 'Auto-shutoff enabled — the motor stops itself on a sustained anomaly'
+                          : 'Auto-shutoff disabled — the motor keeps running through anomalies'}
                   </p>
                 </div>
               </div>

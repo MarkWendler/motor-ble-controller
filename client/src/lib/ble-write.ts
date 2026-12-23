@@ -58,15 +58,33 @@ export async function writeBleCharacteristic(
   return 'withResponse';
 }
 
+/** Last queued write per characteristic, so a command never starts inside another one. */
+const pendingWrites = new WeakMap<BleCharacteristicLike, Promise<BleWriteMode>>();
+
 /**
  * Write a full SPP payload in ≤20-byte chunks. Firmware reassembles until '\\n',
  * so long commands like `wifi connect <ssid> <psk>` must be split or the GATT
  * write is rejected / truncated at the default ATT MTU.
+ *
+ * Calls on the same characteristic run one at a time, in order. A failed write
+ * rejects for its own caller only and does not block the next one.
  */
-export async function writeBleCharacteristicChunked(
+export function writeBleCharacteristicChunked(
   characteristic: BleCharacteristicLike,
   data: BufferSource,
   chunkLen = BLE_SPP_CHUNK_LEN
+): Promise<BleWriteMode> {
+  const writeNow = () => writeChunks(characteristic, data, chunkLen);
+  const previous = pendingWrites.get(characteristic);
+  const write = previous ? previous.then(writeNow, writeNow) : writeNow();
+  pendingWrites.set(characteristic, write);
+  return write;
+}
+
+async function writeChunks(
+  characteristic: BleCharacteristicLike,
+  data: BufferSource,
+  chunkLen: number
 ): Promise<BleWriteMode> {
   const bytes = toUint8Array(data);
   if (bytes.length === 0) {
@@ -81,7 +99,7 @@ export async function writeBleCharacteristicChunked(
     const end = Math.min(offset + chunkLen, bytes.length);
     mode = await writeBleCharacteristic(characteristic, bytes.slice(offset, end));
     if (end < bytes.length) {
-      await new Promise((r) => window.setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 15));
     }
   }
   return mode;

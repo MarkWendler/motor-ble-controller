@@ -12,12 +12,14 @@ This demo is designed for exhibition environments, showcasing how the xG24 platf
 
 ### Motor Control
 - **Stop (M0):** Stops the motor completely
-- **Low (M30):** Runs motor at 30 rad/sec (~287 RPM)
-- **High (M50):** Runs motor at 50 rad/sec (~477 RPM)
+- **Low / High:** Preset speeds that depend on the board:
+  - SiWG917 and MG24: 30 / 50 rad/sec (~287 / ~477 RPM)
+  - MG26: 100 / 250 rad/sec (~955 / ~2387 RPM), because its sensorless control needs at least 100 rad/sec
 - **Custom:** Any setpoint from -300 to 300 rad/sec (negative runs in reverse)
-- **Auto-Shutoff:** Lets the firmware stop the motor by itself on a sustained anomaly
+- **Clear fault (F):** Clears a latched motor fault (MG26 only)
+- **Auto-Shutoff:** Lets the firmware stop the motor by itself on a sustained anomaly (not available on MG26)
 
-The two presets are defined by `MOTOR_PRESET_RAD_S` in `client/src/pages/FanController.tsx`; the button labels are generated from it, so changing a setpoint cannot leave a stale label behind.
+The two presets are defined by `presetRadS` in each board profile in `client/src/lib/ble-profiles.ts`; the button labels are generated from it, so changing a setpoint cannot leave a stale label behind.
 
 ### Real-Time Telemetry Display
 - **Motor Status:** Running, Stop, or Error states with LED indicator
@@ -41,6 +43,7 @@ The two presets are defined by `MOTOR_PRESET_RAD_S` in `client/src/pages/FanCont
 
 - One of the supported boards running the motor control firmware:
   - Silicon Labs MG24 development board or Arduino Nano Matter (SPP firmware example)
+  - Silicon Labs EFR32MG26 board (single-SoC motor firmware, advertised as "Motor Control Demo")
   - Silicon Labs SiWG917 board (predictive-maintenance firmware, adds Wi-Fi)
 - Device with Bluetooth 5.0+ and Web Bluetooth API support
 - USB power for the motor control board
@@ -75,8 +78,8 @@ The two presets are defined by `MOTOR_PRESET_RAD_S` in `client/src/pages/FanCont
 
 2. **Control the Motor:**
    - Click **Stop** to halt the motor (sends M0)
-   - Click **Low** to run at 10 rad/sec (sends M10)
-   - Click **High** to run at 20 rad/sec (sends M20)
+   - Click **Low** or **High** to run at the preset speed shown on the button
+   - On MG26, click **Clear fault** to clear a latched fault (sends F)
 
 3. **Monitor Feedback:**
    - Real-time motor status updates from the device
@@ -92,10 +95,11 @@ The two presets are defined by `MOTOR_PRESET_RAD_S` in `client/src/pages/FanCont
 ### Command Format
 Commands are sent to the motor control board as simple text strings:
 - `M0` - Stop motor
-- `M30` - Set speed to 30 rad/sec (Low preset)
-- `M50` - Set speed to 50 rad/sec (High preset)
+- `M30` / `M50` - Low / High preset on SiWG917 and MG24
+- `M100` / `M250` - Low / High preset on MG26
 - `M<n>` - Any setpoint in -300..300 rad/sec; negative runs in reverse
-- `AOFF1` / `AOFF0` - Enable / disable firmware auto-shutoff
+- `F` - Clear a latched fault (MG26 only)
+- `AOFF1` / `AOFF0` - Enable / disable firmware auto-shutoff (not on MG26)
 
 Each command is terminated with a newline character (`\n`).
 
@@ -138,7 +142,7 @@ The score is mapped to a state at fixed thresholds (`ANOMALY_SLOWED_SCORE` and `
 
 The meter bands read from those same constants, so the percentage and the state readout can never disagree.
 
-With **Auto-Shutoff** enabled (`AOFF1`), the firmware stops the motor itself once an anomaly persists, rather than relying on the operator. The toggle reflects what the app last sent; it resets to off on disconnect, matching the firmware default.
+With **Auto-Shutoff** enabled (`AOFF1`), the firmware stops the motor itself once an anomaly persists, rather than relying on the operator. The toggle reflects what the app last sent; it resets to off on disconnect, matching the firmware default. The MG26 firmware has no `AOFF` command, so the toggle is disabled there.
 
 ### Detection Modes
 
@@ -201,22 +205,23 @@ The **DBG** button at the bottom right opens a log of SPP traffic. Received tele
 ## Technical Implementation Details
 
 ### Web Bluetooth SPP Connection
-The application uses the Web Bluetooth API to establish a connection to the SPP (Serial Port Profile) service. Both supported firmware generations advertise the same service UUID:
+The application uses the Web Bluetooth API to establish a connection to the SPP (Serial Port Profile) service. All supported boards advertise the same service UUID:
 
 - **Advertised Service UUID:** `4880c12c-fdcb-4077-8920-a450d7f9b907` (Custom SPP Service)
 
-They differ in the UUIDs their GATT tables expose, so the board is identified after connecting rather than from the advertisement:
+The board is identified after connecting, from the UUIDs its GATT table exposes. MG26 and MG24 expose the same ones, so the MG26 is recognised by its exact Bluetooth name, `Motor Control Demo`:
 
 | Board | GATT Service UUID | GATT Characteristic UUID |
 | --- | --- | --- |
 | MG24 / Arduino Nano Matter | `4880c12c-fdcb-4077-8920-a450d7f9b907` | `fec26ec4-6d71-4442-9f81-55bc21d658d6` |
+| MG26 (named `Motor Control Demo`) | `4880c12c-fdcb-4077-8920-a450d7f9b907` | `fec26ec4-6d71-4442-9f81-55bc21d658d6` |
 | SiWG917 predictive maintenance | `4880c12c-fdcb-4077-2089-50a407b9f9d7` | `fec26ec4-6d71-4442-819f-bc55d658d621` |
 
 The SiWG917 firmware builds its GATT table from Si91x `uuid_t` byte arrays whose ordering does not round-trip through Chrome, which is why the same firmware constants surface with the trailing groups byte-swapped.
 
 After the GATT connection is up, `resolveBleProfile()` in `client/src/lib/ble-profiles.ts` enumerates the services the board actually exposes and matches them against the table above. It deliberately avoids requesting a UUID the board does not have, because such a lookup stalls BlueZ ATT for roughly 30 seconds and delays telemetry. The matched board is logged to the in-app debug console (the **DBG** button, bottom right).
 
-Wi-Fi commands only exist in the SiWG917 firmware. On an MG24 board the Wi-Fi UI is hidden and no Wi-Fi probe is sent.
+Wi-Fi commands only exist in the SiWG917 firmware. On an MG24 or MG26 board the Wi-Fi UI is hidden and no Wi-Fi probe is sent.
 
 ### Message Parsing
 Incoming feedback is buffered and parsed line-by-line using regex patterns to extract:
