@@ -22,7 +22,8 @@ export class WifiHttpTransport implements DeviceTransport {
   private onDisconnect: (() => void) | null = null;
   private stopped = false;
   private failCount = 0;
-  private inFlight = false;
+  /** Identifies the current polling loop, so one from before a pause() cannot carry on. */
+  private loopId = 0;
 
   constructor(ip: string, port = 80) {
     this.baseUrl = `http://${ip}${port === 80 ? '' : `:${port}`}`;
@@ -82,6 +83,11 @@ export class WifiHttpTransport implements DeviceTransport {
     if (lastErr instanceof DOMException && lastErr.name === 'AbortError') {
       throw new Error(`Timed out reaching device at ${ip} — check same LAN / IP`);
     }
+    if (lastErr instanceof TypeError && window.location.protocol === 'https:') {
+      throw new Error(
+        `Cannot reach ${ip}. This page was opened over HTTPS, and browsers can block the device's plain-HTTP address from there. Run the UI locally at http://localhost:3000/motor-ble-controller/ to use Wi-Fi.`
+      );
+    }
     if (lastErr instanceof TypeError) {
       throw new Error(
         `Cannot reach ${ip} on the local network (blocked or offline). Confirm the device is on Wi-Fi and this PC is on the same LAN.`
@@ -91,20 +97,15 @@ export class WifiHttpTransport implements DeviceTransport {
   }
 
   start(onData: (chunk: string) => void, onDisconnect?: () => void, pollMs = DEFAULT_POLL_MS): void {
+    this.pause();
     this.onData = onData;
     this.onDisconnect = onDisconnect ?? null;
     this.stopped = false;
     this.failCount = 0;
-    this.inFlight = false;
+    const loop = ++this.loopId;
+    const ended = () => this.stopped || loop !== this.loopId;
 
     const tick = async () => {
-      if (this.stopped) return;
-      if (this.inFlight) {
-        this.pollTimer = window.setTimeout(tick, pollMs);
-        return;
-      }
-
-      this.inFlight = true;
       const ctrl = new AbortController();
       const timer = window.setTimeout(() => ctrl.abort(), POLL_TIMEOUT_MS);
       try {
@@ -114,21 +115,22 @@ export class WifiHttpTransport implements DeviceTransport {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
+        if (ended()) return;
         this.failCount = 0;
         if (text) this.onData?.(text.endsWith('\n') ? text : `${text}\n`);
       } catch {
+        if (ended()) return;
         this.failCount += 1;
-        if (this.failCount >= MAX_POLL_FAILURES && !this.stopped) {
+        if (this.failCount >= MAX_POLL_FAILURES) {
           this.stopped = true;
           this.onDisconnect?.();
           return;
         }
       } finally {
         window.clearTimeout(timer);
-        this.inFlight = false;
       }
 
-      if (!this.stopped) {
+      if (!ended()) {
         this.pollTimer = window.setTimeout(tick, pollMs);
       }
     };
@@ -163,8 +165,7 @@ export class WifiHttpTransport implements DeviceTransport {
 
   /** Resume polling after a failed BLE switch. */
   resume(pollMs = DEFAULT_POLL_MS): void {
-    if (!this.onData) return;
-    if (!this.stopped && this.pollTimer !== null) return;
+    if (!this.onData || !this.stopped) return;
     this.start(this.onData, this.onDisconnect ?? undefined, pollMs);
   }
 
@@ -176,11 +177,7 @@ export class WifiHttpTransport implements DeviceTransport {
    */
   async disconnect(options?: { leaveAp?: boolean }): Promise<void> {
     /* Stop /telemetry first — firmware HTTP is single-client. */
-    this.stopped = true;
-    if (this.pollTimer !== null) {
-      window.clearTimeout(this.pollTimer);
-      this.pollTimer = null;
-    }
+    this.pause();
 
     if (options?.leaveAp) {
       try {

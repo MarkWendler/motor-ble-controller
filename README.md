@@ -11,19 +11,21 @@ This demo is designed for exhibition environments, showcasing how the xG24 platf
 ## Features
 
 ### Motor Control
-- **Stop (M0):** Stops the motor completely
+- **Stop:** Stops the motor completely (sends `E0` on MG26, `M0` on the other boards)
 - **Low / High:** Preset speeds that depend on the board:
   - SiWG917 and MG24: 30 / 50 rad/sec (~287 / ~477 RPM)
   - MG26: 100 / 250 rad/sec (~955 / ~2387 RPM), because its sensorless control needs at least 100 rad/sec
-- **Custom:** Any setpoint from -300 to 300 rad/sec (negative runs in reverse)
+- **Custom:** Any whole-number setpoint from -300 to 300 rad/sec (negative runs in reverse, 0 stops)
 - **Clear fault (F):** Clears a latched motor fault (MG26 only)
 - **Auto-Shutoff:** Lets the firmware stop the motor by itself on a sustained anomaly (not available on MG26)
 
 The two presets are defined by `presetRadS` in each board profile in `client/src/lib/ble-profiles.ts`; the button labels are generated from it, so changing a setpoint cannot leave a stale label behind.
 
+The highlighted button is the last command sent, so it stays put while the motor ramps. If the board reports something else for 3 seconds (a fault, or a command from another interface), the highlight follows the board.
+
 ### Real-Time Telemetry Display
 - **Motor Status:** Running, Stop, or Error states with LED indicator
-- **Speed Display:** Shows both RPM and rad/sec in real-time
+- **Speed Display:** Shows both RPM and rad/sec in real-time, as whole numbers that only move once the speed changes by 3 rad/sec or more (the debug console shows the exact values)
 - **Anomaly Detection:** AI/ML anomaly state, plus the 0–100 score and meter when the firmware reports one
 - **Connection Status:** Live Bluetooth connection indicator
 
@@ -77,7 +79,7 @@ The two presets are defined by `presetRadS` in each board profile in `client/src
    - Wait for connection confirmation (status will show "Connected")
 
 2. **Control the Motor:**
-   - Click **Stop** to halt the motor (sends M0)
+   - Click **Stop** to halt the motor
    - Click **Low** or **High** to run at the preset speed shown on the button
    - On MG26, click **Clear fault** to clear a latched fault (sends F)
 
@@ -94,7 +96,8 @@ The two presets are defined by `presetRadS` in each board profile in `client/src
 
 ### Command Format
 Commands are sent to the motor control board as simple text strings:
-- `M0` - Stop motor
+- `E0` - Stop motor on MG26
+- `M0` - Stop motor on SiWG917 and MG24
 - `M30` / `M50` - Low / High preset on SiWG917 and MG24
 - `M100` / `M250` - Low / High preset on MG26
 - `M<n>` - Any setpoint in -300..300 rad/sec; negative runs in reverse
@@ -104,7 +107,7 @@ Commands are sent to the motor control board as simple text strings:
 Each command is terminated with a newline character (`\n`).
 
 ### Feedback Format
-The motor control board sends feedback approximately every 500ms (2 Hz). Two formats are accepted, and the UI adapts to whichever the board sends. Both may carry an optional `mode:` suffix naming the sensor driving the edge model:
+The motor control board sends feedback several times per second (every 100 ms on MG26). Two formats are accepted, and the UI adapts to whichever the board sends. Both may carry an optional `mode:` suffix naming the sensor driving the edge model:
 
 ```
 Motor: <status>  Speed: <speed_value> Anomaly: <score>% [mode: <imu|audio>]
@@ -126,7 +129,7 @@ Motor: Stop  Speed: 0.00 Anomaly: 0%
 
 **Speed Value:**
 - Floating-point number representing current speed in rad/sec
-- Signed, with a valid magnitude up to 300
+- Signed. Setpoints stop at 300, but readings up to 400 are accepted because the motor can overshoot
 
 ## Anomaly Detection
 
@@ -168,6 +171,8 @@ The **DBG** button at the bottom right opens a log of SPP traffic. Received tele
 
 **Note:** Web Bluetooth requires HTTPS on production deployments (localhost is exempt during development).
 
+**Wi-Fi from the hosted page:** The SiWG917 serves plain HTTP on the local network, and browsers can block that from a page opened over HTTPS. If Wi-Fi cannot reach the board from the hosted page, run the UI locally at `http://localhost:3000/motor-ble-controller/`.
+
 ## Exhibition Setup Guide
 
 ### Pre-Demo Checklist
@@ -183,8 +188,8 @@ The **DBG** button at the bottom right opens a log of SPP traffic. Received tele
 2. **Connect (20s):** Click "Connect Device" and select the motor board
 3. **Demonstrate Modes (60s):**
    - Click Stop → Show motor stopping
-   - Click Low → Show motor running at 10 rad/sec
-   - Click High → Show motor at full 20 rad/sec
+   - Click Low → Show motor running at the low preset
+   - Click High → Show motor running at the high preset
 4. **Highlight Features (30s):**
    - Point out real-time telemetry display
    - Explain anomaly detection indicator
@@ -221,10 +226,12 @@ The SiWG917 firmware builds its GATT table from Si91x `uuid_t` byte arrays whose
 
 After the GATT connection is up, `resolveBleProfile()` in `client/src/lib/ble-profiles.ts` enumerates the services the board actually exposes and matches them against the table above. It deliberately avoids requesting a UUID the board does not have, because such a lookup stalls BlueZ ATT for roughly 30 seconds and delays telemetry. The matched board is logged to the in-app debug console (the **DBG** button, bottom right).
 
-Wi-Fi commands only exist in the SiWG917 firmware. On an MG24 or MG26 board the Wi-Fi UI is hidden and no Wi-Fi probe is sent.
+Wi-Fi commands only exist in the SiWG917 firmware. On an MG24 or MG26 board the Wi-Fi UI is hidden, no Wi-Fi probe is sent, and a short notice says so for 5 seconds after connecting.
+
+The browser remembers only the names of networks the board has joined, never passwords, and the debug console hides the credentials. Network names or passwords with spaces are sent in double quotes, which needs SiWG917 firmware that understands quoted arguments.
 
 ### Message Parsing
-Incoming feedback is buffered and parsed line-by-line using regex patterns to extract:
+Incoming feedback is buffered until a line is complete, then parsed using regex patterns to extract:
 - Motor status (Running/Stop/Error)
 - Current speed in rad/sec
 

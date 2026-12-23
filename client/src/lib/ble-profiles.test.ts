@@ -173,12 +173,14 @@ describe('MG26 detection', () => {
   it('gives each board only the controls its firmware has', () => {
     expect(MG26_BLE_PROFILE).toMatchObject({
       presetRadS: { low: 100, high: 250 },
+      stopCommand: 'E0',
       supportsAutoShutoff: false,
       supportsClearFault: true,
     });
     for (const profile of [PM_BLE_PROFILE, LEGACY_BLE_PROFILE]) {
       expect(profile).toMatchObject({
         presetRadS: { low: 30, high: 50 },
+        stopCommand: 'M0',
         supportsAutoShutoff: true,
         supportsClearFault: false,
       });

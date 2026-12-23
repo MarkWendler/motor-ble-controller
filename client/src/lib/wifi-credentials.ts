@@ -1,7 +1,6 @@
+/** Names only: the device keeps its own password in NVM, the browser never stores one. */
 export type StoredWifiNetwork = {
   ssid: string;
-  /** Host-side cache only; device also stores credentials in NVM. */
-  password?: string;
 };
 
 const NETWORKS_KEY = 'pm.wifi.networks';
@@ -13,19 +12,27 @@ export function loadStoredWifiNetworks(): StoredWifiNetwork[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as StoredWifiNetwork[];
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((n) => typeof n?.ssid === 'string' && n.ssid.length > 0);
+    const networks = parsed
+      .filter((n) => typeof n?.ssid === 'string' && n.ssid.length > 0)
+      .map(({ ssid }) => ({ ssid }));
+    /* Earlier versions saved passwords in plain text; erase any that are left. */
+    if (parsed.some((n) => n && 'password' in n)) {
+      localStorage.setItem(NETWORKS_KEY, JSON.stringify(networks));
+    }
+    return networks;
   } catch {
     return [];
   }
 }
 
-export function saveWifiNetwork(network: StoredWifiNetwork): void {
-  const list = loadStoredWifiNetworks().filter((n) => n.ssid !== network.ssid);
-  list.unshift({ ssid: network.ssid, password: network.password });
+/** Remember a network. Call only once the device has actually joined it. */
+export function saveWifiNetwork(ssid: string): void {
+  const list = loadStoredWifiNetworks().filter((n) => n.ssid !== ssid);
+  list.unshift({ ssid });
   localStorage.setItem(NETWORKS_KEY, JSON.stringify(list.slice(0, 8)));
 }
 
-/** Clear browser-cached SSIDs/passwords (keeps UI in sync after device NVM erase). */
+/** Clear browser-cached SSIDs (keeps UI in sync after device NVM erase). */
 export function clearStoredWifiNetworks(): void {
   localStorage.removeItem(NETWORKS_KEY);
 }

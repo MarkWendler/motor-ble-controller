@@ -61,6 +61,9 @@ export async function writeBleCharacteristic(
 /** Last queued write per characteristic, so a command never starts inside another one. */
 const pendingWrites = new WeakMap<BleCharacteristicLike, Promise<BleWriteMode>>();
 
+/** Characteristics whose last command failed part-way, leaving half a line on the board. */
+const unfinishedLines = new WeakSet<BleCharacteristicLike>();
+
 /**
  * Write a full SPP payload in ≤20-byte chunks. Firmware reassembles until '\\n',
  * so long commands like `wifi connect <ssid> <psk>` must be split or the GATT
@@ -90,17 +93,27 @@ async function writeChunks(
   if (bytes.length === 0) {
     return 'withoutResponse';
   }
+  if (unfinishedLines.has(characteristic)) {
+    /* End the leftover half line first, or it would swallow this command (even Stop). */
+    await writeBleCharacteristic(characteristic, new TextEncoder().encode('\n'));
+    unfinishedLines.delete(characteristic);
+  }
   if (bytes.length <= chunkLen) {
     return writeBleCharacteristic(characteristic, bytes);
   }
 
   let mode: BleWriteMode = 'withoutResponse';
-  for (let offset = 0; offset < bytes.length; offset += chunkLen) {
-    const end = Math.min(offset + chunkLen, bytes.length);
-    mode = await writeBleCharacteristic(characteristic, bytes.slice(offset, end));
-    if (end < bytes.length) {
-      await new Promise((r) => setTimeout(r, 15));
+  try {
+    for (let offset = 0; offset < bytes.length; offset += chunkLen) {
+      const end = Math.min(offset + chunkLen, bytes.length);
+      mode = await writeBleCharacteristic(characteristic, bytes.slice(offset, end));
+      if (end < bytes.length) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
     }
+  } catch (err) {
+    unfinishedLines.add(characteristic);
+    throw err;
   }
   return mode;
 }

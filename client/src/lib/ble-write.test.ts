@@ -73,4 +73,15 @@ describe('writeBleCharacteristicChunked', () => {
     expect(results.map((result) => result.status)).toEqual(['rejected', 'fulfilled']);
     expect(written).toEqual(['M0\n']);
   });
+
+  it('ends a half-sent line before the next command, so Stop is not swallowed', async () => {
+    const long = 'wifi connect my-network my-password\n';
+    const { characteristic, written } = fakeCharacteristic(long.slice(BLE_SPP_CHUNK_LEN));
+
+    await expect(writeBleCharacteristicChunked(characteristic, encode(long))).rejects.toThrow();
+    await writeBleCharacteristicChunked(characteristic, encode('M0\n'));
+    await writeBleCharacteristicChunked(characteristic, encode('M30\n'));
+
+    expect(written).toEqual([long.slice(0, BLE_SPP_CHUNK_LEN), '\n', 'M0\n', 'M30\n']);
+  });
 });

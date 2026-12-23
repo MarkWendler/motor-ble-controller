@@ -24,6 +24,8 @@ export interface BleProfile {
   deviceName?: string;
   /** Setpoints in rad/s behind the Low and High buttons. */
   presetRadS: { low: number; high: number };
+  /** Command behind Stop, and behind a custom speed of 0. */
+  stopCommand: 'M0' | 'E0';
   /** Firmware generation that understands the `wifi` SPP commands. */
   supportsWifi: boolean;
   /** Firmware that understands `AOFF1` / `AOFF0`. */
@@ -39,6 +41,7 @@ export const PM_BLE_PROFILE: BleProfile = {
   serviceUuid: '4880c12c-fdcb-4077-2089-50a407b9f9d7',
   characteristicUuid: 'fec26ec4-6d71-4442-819f-bc55d658d621',
   presetRadS: { low: 30, high: 50 },
+  stopCommand: 'M0',
   supportsWifi: true,
   supportsAutoShutoff: true,
   supportsClearFault: false,
@@ -51,6 +54,7 @@ export const LEGACY_BLE_PROFILE: BleProfile = {
   serviceUuid: '4880c12c-fdcb-4077-8920-a450d7f9b907',
   characteristicUuid: 'fec26ec4-6d71-4442-9f81-55bc21d658d6',
   presetRadS: { low: 30, high: 50 },
+  stopCommand: 'M0',
   supportsWifi: false,
   supportsAutoShutoff: true,
   supportsClearFault: false,
@@ -63,6 +67,7 @@ export const MG26_BLE_PROFILE: BleProfile = {
   label: 'MG26 Motor Control Demo',
   deviceName: 'Motor Control Demo',
   presetRadS: { low: 100, high: 250 }, // the sensorless observer is only stable from 100 rad/s
+  stopCommand: 'E0',
   supportsAutoShutoff: false,
   supportsClearFault: true,
 };
